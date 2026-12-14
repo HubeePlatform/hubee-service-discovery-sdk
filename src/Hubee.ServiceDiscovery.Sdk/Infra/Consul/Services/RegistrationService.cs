@@ -1,6 +1,7 @@
 ﻿using System;
 using Consul;
 using System.IO;
+using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Options;
@@ -15,12 +16,16 @@ namespace Hubee.ServiceDiscovery.Sdk.Infra.Consul.Services
 {
     internal class RegistrationService : IHostedService
     {
-        private CancellationTokenSource _stoppingCancellationTokenSource;
+        // The deregister must not hold the shutdown when Consul does not answer.
+        private static readonly TimeSpan ConsulTimeout = TimeSpan.FromSeconds(3);
+
+        private readonly CancellationTokenSource _stoppingCancellationTokenSource = new CancellationTokenSource();
         private readonly IConsulClient _consulClient;
         private readonly IHostingEnvironment _hostingEnvironment;
         private readonly IServer _server;
         private readonly IOptions<HubeeServiceDiscoveryConfig> _config;
         private string _instanceRegistrationId;
+        private int _deregistered;
         private readonly ILogger<RegistrationService> _logger;
         private readonly IApplicationLifetime _applicationLifetime;
 
@@ -41,57 +46,74 @@ namespace Hubee.ServiceDiscovery.Sdk.Infra.Consul.Services
             _applicationLifetime = applicationLifetime;
         }
 
-        public async Task StartAsync(CancellationToken cancellationToken)
+        public Task StartAsync(CancellationToken cancellationToken)
         {
-            try
-            {
-                _applicationLifetime.ApplicationStarted.Register(async () =>
-                {
-                    _stoppingCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    var servicePort = ServiceHelper.GetPort(_server);
-                    var serviceIp = ServiceHelper.GetNonLoopbackIp();
+            // async void on purpose: a registration failure must reach the process and stop it, instead of staying in an
+            // unobserved task and leaving an instance that serves but is not in Consul.
+            _applicationLifetime.ApplicationStarted.Register(async () => await RegisterAsync());
 
-                    _instanceRegistrationId = _config.Value.GetInstanceRegistrationId();
+            // ApplicationStopping fires while Kestrel still accepts connections; StopAsync only runs after Kestrel has stopped
+            // and finished the requests in flight. Leaving Consul here shortens the time Kong keeps sending to a closed port,
+            // and Kong retries a refused connection on another replica.
+            _applicationLifetime.ApplicationStopping.Register(() => DeregisterAsync("ApplicationStopping").GetAwaiter().GetResult());
 
-                    var registration = new AgentServiceRegistration
-                    {
-                        ID = _instanceRegistrationId,
-                        Name = _config.Value.ServiceName,
-                        Address = serviceIp,
-                        Port = servicePort,
-                        Check = new AgentServiceCheck
-                        {
-                            HTTP = $"http://{serviceIp}:{servicePort}/{_config.Value.HealthCheck.Endpoint}",
-                            Interval = TimeSpan.FromSeconds(_config.Value.HealthCheck.Interval),
-                            DeregisterCriticalServiceAfter = TimeSpan.FromSeconds(_config.Value.HealthCheck.DeregisterCriticalServiceAfter),
-                        }
-                    };
-
-                    await _consulClient.Agent.ServiceDeregister(registration.ID, _stoppingCancellationTokenSource.Token);
-                    await _consulClient.Agent.ServiceRegister(registration, _stoppingCancellationTokenSource.Token);
-
-                    RegisterConsulInstanceId();
-                });
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, $"Service discovery: register service ({_config.Value.ServiceName}) failed", ex.StackTrace);
-                throw ex;
-            }
+            return Task.CompletedTask;
         }
 
-        public async Task StopAsync(CancellationToken cancellationToken)
+        // Fallback when the deregister on ApplicationStopping failed. It ignores the host token, which arrives cancelled
+        // when the requests in flight used the whole shutdown timeout.
+        public Task StopAsync(CancellationToken cancellationToken) => DeregisterAsync("StopAsync");
+
+        private async Task RegisterAsync()
         {
+            var servicePort = ServiceHelper.GetPort(_server);
+            var serviceIp = ServiceHelper.GetNonLoopbackIp();
+
+            _instanceRegistrationId = _config.Value.GetInstanceRegistrationId();
+
+            var registration = new AgentServiceRegistration
+            {
+                ID = _instanceRegistrationId,
+                Name = _config.Value.ServiceName,
+                Address = serviceIp,
+                Port = servicePort,
+                Check = new AgentServiceCheck
+                {
+                    HTTP = $"http://{serviceIp}:{servicePort}/{_config.Value.HealthCheck.Endpoint}",
+                    Interval = TimeSpan.FromSeconds(_config.Value.HealthCheck.Interval),
+                    DeregisterCriticalServiceAfter = TimeSpan.FromSeconds(_config.Value.HealthCheck.DeregisterCriticalServiceAfter),
+                }
+            };
+
+            await _consulClient.Agent.ServiceRegister(registration, _stoppingCancellationTokenSource.Token);
+
+            RegisterConsulInstanceId();
+        }
+
+        private async Task DeregisterAsync(string origin)
+        {
+            var instanceId = _instanceRegistrationId;
+            if (instanceId == null || Interlocked.Exchange(ref _deregistered, 1) == 1)
+                return;
+
+            _stoppingCancellationTokenSource.Cancel();
             try
             {
-                _logger.LogInformation($"Deregistering {_instanceRegistrationId}");
-                _stoppingCancellationTokenSource.Cancel();
-                await _consulClient.Agent.ServiceDeregister(_instanceRegistrationId, cancellationToken);
+                using (var timeout = new CancellationTokenSource(ConsulTimeout))
+                {
+                    await _consulClient.Agent.ServiceDeregister(instanceId, timeout.Token);
+                }
+                _logger.LogInformation($"Service discovery: {instanceId} deregistered ({origin})");
+            }
+            catch (ConsulRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+            {
+                // The deploy (up_service.sh) already took the instance out of Consul.
+                _logger.LogInformation($"Service discovery: {instanceId} was already out of Consul ({origin})");
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, $"Service discovery: deregisteration service ({_config.Value.ServiceName}) failed", ex.StackTrace);
-                throw ex;
+                Interlocked.Exchange(ref _deregistered, 0);
+                _logger.LogError(ex, $"Service discovery: deregister of {instanceId} failed ({origin})");
             }
         }
 
