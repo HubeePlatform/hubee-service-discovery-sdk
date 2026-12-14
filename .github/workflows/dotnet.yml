@@ -7,6 +7,9 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
     - uses: actions/checkout@v2
     - name: Setup .NET
@@ -17,10 +20,10 @@ jobs:
       run: dotnet pack --configuration Release
     - name: Push to GitHub Feed
       env:
-        ORG_GITHUB_PACKAGES_PASSWORD:  ${{ secrets.ORG_GITHUB_PACKAGES_PASSWORD }}
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       shell: bash
       run: |
         for f in /home/runner/work/hubee-service-discovery-sdk/hubee-service-discovery-sdk/src/Hubee.ServiceDiscovery.Sdk/bin/Release/*.nupkg
         do
-          dotnet nuget push "$f" --source "https://nuget.pkg.github.com/HubeePlatform/index.json" -k $ORG_GITHUB_PACKAGES_PASSWORD --skip-duplicate
+          dotnet nuget push "$f" --source "https://nuget.pkg.github.com/HubeePlatform/index.json" -k "$GITHUB_TOKEN" --skip-duplicate
         done
